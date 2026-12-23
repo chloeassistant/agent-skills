@@ -14,10 +14,21 @@ Net token savings: ~11.5K → ~2.3K tokens per turn for skills, with
 better discovery than dumping every description into the system prompt.
 
 Configuration:
-  TOP_K defaults to 6. Override with env var ``SKILL_RETRIEVAL_TOP_K``.
-  System prompt compaction is enabled by default. Set
-  ``SKILL_RETRIEVAL_COMPACT=0`` to keep retrieval injection while leaving the
-  original Hermes skills prompt untouched.
+  TOP_K (BM25 candidate pool) defaults to 6. Override with env var
+  ``SKILL_RETRIEVAL_TOP_K``.
+  INJECT_K (how many of the retrieved candidates are actually injected)
+  defaults to TOP_K. Override with env var ``SKILL_RETRIEVAL_INJECT_K``.
+  Values above TOP_K are clamped. A candidate pool wider than the
+  injected set gives the reranker something to filter: Jev injects its top
+  INJECT_K picks; on any Jev failure BM25's first INJECT_K stand.
+  System prompt compaction is disabled by default in this fork. Set
+  ``SKILL_RETRIEVAL_COMPACT=1`` to rewrite the Hermes skills prompt to
+  names-only; retrieval injection runs either way.
+  Jev rerank is enabled by default through OrcaRouter (key in
+  ``ORCAROUTER_API_KEY``); set ``SKILL_RETRIEVAL_RERANK=off`` to disable it.
+  Jev session caching is disabled by default. Set
+  ``SKILL_RETRIEVAL_RERANK_SESSION_CACHE=1`` to reuse a named session's
+  confirmed candidate workset and avoid redundant external rerank calls.
 """
 
 from __future__ import annotations
@@ -82,26 +93,47 @@ _COMPACT_SENTINEL = "<!-- skill-retrieval:compact -->"
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>(.*?)</available_skills>", re.DOTALL)
 
 
-def _parse_top_k(raw: str | None, default: int = _DEFAULT_TOP_K) -> int:
-    """Parse TOP_K from env; invalid/empty values fall back to ``default``."""
+def _parse_top_k(
+    raw: str | None, default: int = _DEFAULT_TOP_K, name: str = "SKILL_RETRIEVAL_TOP_K"
+) -> int:
+    """Parse a size env var (TOP_K, INJECT_K); invalid/empty → ``default``."""
     if raw is None or not str(raw).strip():
         return default
     try:
         value = int(str(raw).strip())
     except (TypeError, ValueError):
         logger.warning(
-            "Invalid SKILL_RETRIEVAL_TOP_K=%r — using default %d", raw, default
+            "Invalid %s=%r — using default %d", name, raw, default
         )
         return default
     if value < 1:
         logger.warning(
-            "SKILL_RETRIEVAL_TOP_K=%r must be >= 1 — using default %d", raw, default
+            "%s=%r must be >= 1 — using default %d", name, raw, default
         )
         return default
     return value
 
 
-def _parse_bool_env(raw: str | None, *, default: bool = True) -> bool:
+def _parse_inject_k(raw: str | None, top_k: int) -> int:
+    """Parse INJECT_K; unset → top_k; out of range clamped, never rejected."""
+    if raw is None or not str(raw).strip():
+        return top_k
+    value = _parse_top_k(raw, default=top_k, name="SKILL_RETRIEVAL_INJECT_K")
+    if value > top_k:
+        logger.warning(
+            "SKILL_RETRIEVAL_INJECT_K=%d exceeds candidate top_k=%d — clamping",
+            value, top_k,
+        )
+        return top_k
+    return value
+
+
+def _parse_bool_env(
+    raw: str | None,
+    *,
+    default: bool = True,
+    name: str = "SKILL_RETRIEVAL_COMPACT",
+) -> bool:
     """Parse a permissive boolean env var without failing plugin startup."""
     if raw is None or not str(raw).strip():
         return default
@@ -110,12 +142,18 @@ def _parse_bool_env(raw: str | None, *, default: bool = True) -> bool:
         return True
     if value in {"0", "false", "no", "off"}:
         return False
-    logger.warning("Invalid SKILL_RETRIEVAL_COMPACT=%r — using default %s", raw, default)
+    logger.warning("Invalid %s=%r — using default %s", name, raw, default)
     return default
 
 
 TOP_K = _parse_top_k(os.environ.get("SKILL_RETRIEVAL_TOP_K"))
-COMPACT_SYSTEM_PROMPT = _parse_bool_env(os.environ.get("SKILL_RETRIEVAL_COMPACT"), default=False)  # local: never touch the system prompt
+INJECT_K = _parse_inject_k(os.environ.get("SKILL_RETRIEVAL_INJECT_K"), TOP_K)
+COMPACT_SYSTEM_PROMPT = _parse_bool_env(os.environ.get("SKILL_RETRIEVAL_COMPACT"), default=False)
+RERANK_SESSION_CACHE = _parse_bool_env(
+    os.environ.get("SKILL_RETRIEVAL_RERANK_SESSION_CACHE"),
+    default=False,
+    name="SKILL_RETRIEVAL_RERANK_SESSION_CACHE",
+)
 
 # Capability snapshots captured from the llm_request middleware: the skill
 # names currently visible in Hermes' <available_skills> block, keyed by
@@ -127,9 +165,32 @@ COMPACT_SYSTEM_PROMPT = _parse_bool_env(os.environ.get("SKILL_RETRIEVAL_COMPACT"
 # turn and must NOT be applied (hook falls back to the fail-open get_index()).
 _SNAPSHOT_MAX_AGE_S = 30.0
 _MAX_SNAPSHOT_SESSIONS = 256
+_MAX_RERANK_SESSION_STATES = 256
 _session_capability_snaps: "OrderedDict[str, tuple[float, frozenset]]" = OrderedDict()
 _session_platforms: "OrderedDict[str, str]" = OrderedDict()
+_session_rerank_states: "OrderedDict[str, tuple[frozenset, frozenset]]" = OrderedDict()
 _llm_request_warned = False
+
+# Durable mirror of the snapshot LRU (issue #39): the plugin module is
+# re-instantiated between turns, so module globals cannot carry a snapshot
+# across that boundary. The core-provided plugin_storage db is the recovery
+# source on a memory miss; eviction deletes the mirrored row. Fail-soft:
+# a durable op failure counts toward a consecutive-failure counter (any
+# success resets it); THREE consecutive failures disable the durable path
+# for THIS module instance and behavior falls back to 0.8.0 in-memory only.
+# A failed durable capture parks its evicted sids on the pending list so
+# the next successful capture still deletes those rows (eviction = skip).
+_snapshot_store_ok: bool = True
+_snapshot_store_failures: int = 0
+_snapshot_pending_evictions: "list[str]" = []
+_SNAPSHOT_STORE_NAME = "skill-retrieval"
+_SNAPSHOT_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS capability_snapshots ("
+    "sid TEXT PRIMARY KEY, "
+    "captured_at REAL NOT NULL, "
+    "names TEXT NOT NULL, "
+    "platform TEXT)"
+)
 
 
 def _resolve_session_id(session_id) -> str:
@@ -152,6 +213,242 @@ def _resolve_session_id(session_id) -> str:
     return sid
 
 
+def _can_reuse_session_rerank(session_id: str | None, candidate_ids) -> bool:
+    """Return whether BM25's injected candidates fit a confirmed workset.
+
+    The cache is deliberately limited to named sessions. Anonymous requests
+    cannot be isolated safely and always take the normal rerank path.
+    """
+    if not RERANK_SESSION_CACHE:
+        return False
+    sid = _resolve_session_id(session_id)
+    if not sid:
+        return False
+    state = _session_rerank_states.get(sid)
+    if state is None:
+        return False
+    workset, confirmed_fallbacks = state
+    would_inject = frozenset(list(candidate_ids)[:INJECT_K])
+    if not would_inject.issubset(workset | confirmed_fallbacks):
+        return False
+    _session_rerank_states.move_to_end(sid)
+    return True
+
+
+def _remember_session_rerank(
+    session_id: str | None,
+    candidate_ids,
+    injected_ids,
+) -> None:
+    """Freeze an initial workset or remember newly confirmed fallbacks."""
+    if not RERANK_SESSION_CACHE:
+        return
+    sid = _resolve_session_id(session_id)
+    if not sid:
+        return
+    candidate_set = frozenset(candidate_ids)
+    injected_set = frozenset(injected_ids)
+    previous = _session_rerank_states.get(sid)
+    if previous is None:
+        state = (candidate_set, frozenset())
+    else:
+        workset, confirmed_fallbacks = previous
+        state = (workset, confirmed_fallbacks | (injected_set - workset))
+    _session_rerank_states[sid] = state
+    _session_rerank_states.move_to_end(sid)
+    while len(_session_rerank_states) > _MAX_RERANK_SESSION_STATES:
+        _session_rerank_states.popitem(last=False)
+
+
+def _clear_session_rerank_cache() -> None:
+    _session_rerank_states.clear()
+
+
+def _resolve_plugin_db():
+    """Lazily resolve the plugin_storage factory: ``plugin_db(name) -> conn``.
+
+    ``sys.modules`` is checked FIRST so a test stub (or an already-imported
+    core module) wins; only then is a real import attempted. Resolution is
+    per operation — never at import time — so re-instantiated plugin
+    modules re-resolve cleanly. None means storage is unavailable and the
+    durable path stays off (0.8.0 behavior).
+    """
+    try:
+        module = sys.modules.get("plugins.plugin_storage")
+        if module is None:
+            module = importlib.import_module("plugins.plugin_storage")
+        plugin_db = getattr(module, "plugin_db", None)
+        return plugin_db if callable(plugin_db) else None
+    except Exception:
+        return None
+
+
+def _note_snapshot_store_failure(reason: str) -> None:
+    """Count one durable-store failure; three in a row disable the path.
+
+    Fail-soft: never raises into the request path. A transient failure
+    leaves the durable path live (any success resets the count); three
+    consecutive failures turn it off for THIS module instance.
+    """
+    global _snapshot_store_failures, _snapshot_store_ok
+    _snapshot_store_failures += 1
+    logger.debug(reason, exc_info=True)
+    if _snapshot_store_failures >= 3:
+        _snapshot_store_ok = False
+
+
+def _note_snapshot_store_success() -> None:
+    """Any successful durable operation resets the failure count."""
+    global _snapshot_store_failures
+    _snapshot_store_failures = 0
+
+
+def _open_snapshot_store():
+    """Open the durable snapshot store, or None when it is unavailable/off."""
+    if not _snapshot_store_ok:
+        return None
+    plugin_db = _resolve_plugin_db()
+    if plugin_db is None:
+        return None
+    try:
+        conn = plugin_db(_SNAPSHOT_STORE_NAME)
+        conn.execute(_SNAPSHOT_TABLE_DDL)
+        return conn
+    except Exception:
+        _note_snapshot_store_failure("capability snapshot store unavailable")
+        return None
+
+
+def _encode_snapshot_names(names: frozenset) -> str:
+    """Serialize visible skill names for the durable row (no new imports).
+
+    Skill names are extracted from single rendered prompt lines, so they
+    never contain newlines; a sorted newline join round-trips exactly. Any
+    name that does contain a newline is dropped (R1-11) so it cannot
+    corrupt the join.
+    """
+    return "\n".join(sorted(name for name in names if "\n" not in name))
+
+
+def _decode_snapshot_names(raw: str) -> frozenset:
+    """Inverse of _encode_snapshot_names; empty parts (empty set) drop out."""
+    return frozenset(part for part in raw.split("\n") if part)
+
+
+def _remember_snapshot_durable(
+    sid: str,
+    captured_at: float,
+    names: frozenset,
+    platform: str | None,
+    evicted: "list[str]",
+) -> None:
+    """Mirror one capture into the durable store; evictions delete rows.
+
+    Fail-soft: never raises into the request path. Order per the brief:
+    first flush pending evictions parked by earlier failed captures, then
+    upsert the row (a platform-less recapture keeps the stored platform,
+    R1-3), delete rows for sids the memory LRU evicted this call, then
+    prune the store to _MAX_SNAPSHOT_SESSIONS rows. The prune orders by
+    use time — captured_at DESC with a rowid DESC tie-break (R1-1/R1-9).
+    When the durable write cannot happen, the evicted sids wait on the
+    pending list so the next successful capture still deletes their rows
+    (eviction means skip, R1-2).
+    """
+    conn = _open_snapshot_store()
+    if conn is None:
+        _snapshot_pending_evictions.extend(evicted)
+        return
+    try:
+        with conn:
+            for pending_sid in _snapshot_pending_evictions:
+                conn.execute(
+                    "DELETE FROM capability_snapshots WHERE sid = ?",
+                    (pending_sid,),
+                )
+            conn.execute(
+                "INSERT INTO capability_snapshots"
+                " (sid, captured_at, names, platform)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(sid) DO UPDATE SET"
+                " captured_at = excluded.captured_at,"
+                " names = excluded.names,"
+                " platform = COALESCE(excluded.platform, platform)",
+                (sid, captured_at, _encode_snapshot_names(names), platform or None),
+            )
+            for evicted_sid in evicted:
+                conn.execute(
+                    "DELETE FROM capability_snapshots WHERE sid = ?",
+                    (evicted_sid,),
+                )
+            conn.execute(
+                "DELETE FROM capability_snapshots WHERE sid NOT IN"
+                " (SELECT sid FROM capability_snapshots"
+                "  ORDER BY captured_at DESC, rowid DESC LIMIT ?)",
+                (_MAX_SNAPSHOT_SESSIONS,),
+            )
+        _snapshot_pending_evictions.clear()
+        _note_snapshot_store_success()
+    except Exception:
+        _snapshot_pending_evictions.extend(evicted)
+        _note_snapshot_store_failure("durable capture failed")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _recall_snapshot_durable(sid: str) -> "tuple[float, frozenset, str | None] | None":
+    """Recover (captured_at, names, platform) from the durable store.
+
+    Returns None when the row is missing or the store is unavailable. For
+    the anonymous sid "" only, a row older than _SNAPSHOT_MAX_AGE_S is
+    deleted and treated as missing — named sessions never expire. A
+    successful named recall touches the row's captured_at (use time,
+    R1-1) so actively-read sessions survive the prune, and the touched
+    timestamp is what repopulates the memory LRU; the anonymous row is
+    never touched, keeping its capture-anchored staleness window.
+    """
+    conn = _open_snapshot_store()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT captured_at, names, platform FROM capability_snapshots"
+            " WHERE sid = ?",
+            (sid,),
+        ).fetchone()
+        result = None
+        if row is not None:
+            captured_at, raw_names, platform = row
+            if not sid and time.time() - captured_at > _SNAPSHOT_MAX_AGE_S:
+                # Stale anonymous snapshot — belongs to another turn. Fail open.
+                with conn:
+                    conn.execute(
+                        "DELETE FROM capability_snapshots WHERE sid = ?", (sid,)
+                    )
+            else:
+                if sid:
+                    captured_at = time.time()
+                    with conn:
+                        conn.execute(
+                            "UPDATE capability_snapshots SET captured_at = ?"
+                            " WHERE sid = ?",
+                            (captured_at, sid),
+                        )
+                result = (captured_at, _decode_snapshot_names(raw_names), platform)
+    except Exception:
+        _note_snapshot_store_failure("capability snapshot store unavailable")
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _note_snapshot_store_success()
+    return result
+
+
 def _remember_capability_snapshot(
     session_id: str | None = None,
     visible_names: frozenset | None = None,
@@ -160,25 +457,35 @@ def _remember_capability_snapshot(
 ) -> None:
     """Store visible skill names from an llm_request rewrite.
 
-    Fail-soft: must never break Hermes' request path.
+    Fail-soft: must never break Hermes' request path. The snapshot is kept
+    in the in-memory LRU (hot path) and mirrored to the durable store so a
+    re-instantiated module can recover it (issue #39). Wall clock
+    (time.time()) is used everywhere snapshots are timestamped so the
+    anonymous staleness window works across module instances.
     """
+    evicted: list[str] = []
     try:
         if visible_names is None:
             return
         names = visible_names if isinstance(visible_names, frozenset) else frozenset(visible_names)
         sid = _resolve_session_id(session_id)
-        _session_capability_snaps[sid] = (time.monotonic(), names)
+        captured_at = time.time()
+        _session_capability_snaps[sid] = (captured_at, names)
         _session_capability_snaps.move_to_end(sid)
         if platform:
             _session_platforms[sid] = str(platform)
             _session_platforms.move_to_end(sid)
         while len(_session_capability_snaps) > _MAX_SNAPSHOT_SESSIONS:
-            evicted, _ = _session_capability_snaps.popitem(last=False)
-            _session_platforms.pop(evicted, None)
+            evicted_sid, _ = _session_capability_snaps.popitem(last=False)
+            _session_platforms.pop(evicted_sid, None)
+            _session_rerank_states.pop(evicted_sid, None)
+            evicted.append(evicted_sid)
         while len(_session_platforms) > _MAX_SNAPSHOT_SESSIONS:
             _session_platforms.popitem(last=False)
     except Exception:
         logger.debug("capability snapshot capture failed", exc_info=True)
+        return
+    _remember_snapshot_durable(sid, captured_at, names, platform, evicted)
 
 
 def _capability_kwargs_for_session(session_id: str | None) -> dict | None:
@@ -186,14 +493,25 @@ def _capability_kwargs_for_session(session_id: str | None) -> dict | None:
     sid = session_id or ""
     snap = _session_capability_snaps.get(sid)
     if snap is None:
-        return None
-    captured_at, names = snap
-    if not sid and time.monotonic() - captured_at > _SNAPSHOT_MAX_AGE_S:
-        # Stale anonymous snapshot — belongs to another turn. Fail open.
-        _session_capability_snaps.pop(sid, None)
-        _session_platforms.pop(sid, None)
-        return None
-    _session_capability_snaps.move_to_end(sid)
+        recovered = _recall_snapshot_durable(sid)
+        if recovered is None:
+            return None
+        captured_at, names, platform = recovered
+        # Read-through: repopulate the memory LRU so this module instance
+        # behaves like the one that captured the snapshot (issue #39).
+        _session_capability_snaps[sid] = (captured_at, names)
+        _session_capability_snaps.move_to_end(sid)
+        if platform:
+            _session_platforms[sid] = str(platform)
+            _session_platforms.move_to_end(sid)
+    else:
+        captured_at, names = snap
+        if not sid and time.time() - captured_at > _SNAPSHOT_MAX_AGE_S:
+            # Stale anonymous snapshot — belongs to another turn. Fail open.
+            _session_capability_snaps.pop(sid, None)
+            _session_platforms.pop(sid, None)
+            return None
+        _session_capability_snaps.move_to_end(sid)
     kwargs: dict = {
         "visible_names": set(names) if names is not None else None,
     }
@@ -473,10 +791,11 @@ def _on_llm_request(
 
 
 def _on_skill_lifecycle(action: str = "", **kwargs) -> None:
-    """Observer: drop the BM25 index on any skill mutation (not mere loads)."""
+    """Drop retrieval caches on any skill mutation (not mere loads)."""
     try:
         if action != "loaded":
             clear_index_cache()
+            _clear_session_rerank_cache()
     except Exception:
         logger.debug("on_skill_lifecycle cache clear failed", exc_info=True)
 
@@ -509,44 +828,69 @@ def _on_pre_llm_call(session_id: str, user_message: str, **kwargs) -> dict | Non
             return None
 
         # Optional Jev semantic rerank stage (SKILL_RETRIEVAL_RERANK=jev).
-        # Advisory: BM25 order is kept on any Jev failure; nothing is ever
-        # dropped — the shortlist is only re-ordered.
+        # Advisory: BM25 order is kept on any Jev failure; the shortlist is
+        # only re-ordered. The injection below then filters to INJECT_K.
         rerank_note = ""
         if RERANK_MODE == "jev" and len(results) >= 2:
-            shortlist = []
-            for skill_id, score in results:
-                info = (
-                    get_skill_info(skill_id, **cap_kwargs)
-                    if cap_kwargs is not None
-                    else get_skill_info(skill_id)
+            bm25_candidate_ids = [skill_id for skill_id, _score in results]
+            reuse_session_workset = _can_reuse_session_rerank(
+                session_id, bm25_candidate_ids
+            )
+            if reuse_session_workset:
+                logger.debug(
+                    "Reused session rerank workset for session %s", session_id
                 )
-                desc = info["description"] if info else ""
-                shortlist.append((skill_id, score, desc))
-            rr = _jev_rerank(user_message, shortlist)
-            if not rr.get("skipped"):
-                # Rebuild (skill_id, score) pairs in the reranked order; keep
-                # the BM25 score for any candidate missing from the result.
-                score_by_id = dict(results)
-                reranked_results = [
-                    (sid, score_by_id[sid])
-                    for sid in rr["order"]
-                    if sid in score_by_id
-                ]
-                if len(reranked_results) == len(results):
-                    results = reranked_results
-                    rerank_note = (
-                        f"\n<!-- jev rerank: applied, "
-                        f"{rr.get('input_tokens', '?')} tok, "
-                        f"{rr.get('latency_ms', 0):.0f} ms -->"
-                    )
-                else:
-                    logger.warning(
-                        "Jev rerank returned incomplete order — keeping BM25"
-                    )
             else:
-                logger.info(
-                    "Jev rerank skipped: %s", rr.get("fallback_reason", "unknown")
+                shortlist = []
+                for skill_id, score in results:
+                    info = (
+                        get_skill_info(skill_id, **cap_kwargs)
+                        if cap_kwargs is not None
+                        else get_skill_info(skill_id)
+                    )
+                    desc = info["description"] if info else ""
+                    shortlist.append((skill_id, score, desc))
+                rr = _jev_rerank(user_message, shortlist)
+                if not rr.get("skipped"):
+                    # Rebuild (skill_id, score) pairs in the reranked order; keep
+                    # the BM25 score for any candidate missing from the result.
+                    score_by_id = dict(results)
+                    reranked_results = [
+                        (sid, score_by_id[sid])
+                        for sid in rr["order"]
+                        if sid in score_by_id
+                    ]
+                    if len(reranked_results) == len(results):
+                        results = reranked_results
+                        _remember_session_rerank(
+                            session_id,
+                            bm25_candidate_ids,
+                            [sid for sid, _score in results[:INJECT_K]],
+                        )
+                        rerank_note = (
+                            f"\n<!-- jev rerank: applied, "
+                            f"{rr.get('input_tokens', '?')} tok, "
+                            f"{rr.get('latency_ms', 0):.0f} ms -->"
+                        )
+                    else:
+                        logger.warning(
+                            "Jev rerank returned incomplete order — keeping BM25"
+                        )
+                else:
+                    logger.info(
+                        "Jev rerank skipped: %s", rr.get("fallback_reason", "unknown")
+                    )
+
+        # Injection split: the candidate pool is TOP_K wide but only the
+        # first INJECT_K entries are injected. With jev rerank applied this
+        # keeps Jev's top picks; on any fallback it keeps BM25's.
+        dropped = len(results) - INJECT_K
+        if dropped > 0:
+            if rerank_note:
+                rerank_note = rerank_note.replace(
+                    " -->", f", kept top {INJECT_K}/{len(results)} -->"
                 )
+            results = results[:INJECT_K]
 
         lines = [
             "## Retrieved Skills (top-K relevant to your query)",
@@ -594,7 +938,10 @@ def register(ctx):
 
     ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     logger.info(
-        "Skill retrieval plugin registered (top_k=%d, compact=%s)",
+        "Skill retrieval plugin registered "
+        "(top_k=%d, inject_k=%d, compact=%s, rerank_session_cache=%s)",
         TOP_K,
+        INJECT_K,
         str(COMPACT_SYSTEM_PROMPT).lower(),
+        str(RERANK_SESSION_CACHE).lower(),
     )

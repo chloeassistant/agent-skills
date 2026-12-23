@@ -8,7 +8,7 @@ description: >-
   skills is a concern, or when skill discovery quality matters.
 license: MIT
 metadata:
-  version: 0.5.0
+  version: 0.7.0
   author: moonlight-lupin
   platforms: [linux, macos, windows]
   tags: [bm25, skill-retrieval, system-prompt, token-optimization, plugin]
@@ -34,10 +34,11 @@ descriptions per turn.
 
 Two-phase progressive disclosure:
 
-1. **Phase 1 — System prompt compaction** (session start): Monkey-patches
-   `build_skills_system_prompt` so the `<available_skills>` block lists skill
-   names only (descriptions stripped). All skills remain discoverable by name
-   (~2K tokens instead of ~11.5K).
+1. **Phase 1 — System prompt compaction** (an `llm_request` middleware):
+   Rewrites the outgoing request's `<available_skills>` block so it lists
+   skill names only (descriptions stripped). All skills remain discoverable
+   by name (~2K tokens instead of ~11.5K). The system prompt Hermes builds
+   is never modified — prompt caching is unaffected.
 
 2. **Phase 2 — Per-turn BM25 retrieval** (`pre_llm_call` hook): Tokenizes the
    user message, ranks active skill descriptions with BM25 Okapi, and injects
@@ -47,11 +48,10 @@ Two-phase progressive disclosure:
 ## Architecture
 
 ```
-Session start
+Each turn (llm_request middleware)
     │
     ▼
-Phase 1: patch build_skills_system_prompt
-    └── <available_skills> → names only (~2K tokens)
+Phase 1: rewrite <available_skills> → names only (~2K tokens, request only)
 
 Each turn (pre_llm_call)
     │
@@ -102,8 +102,8 @@ until it is enabled (this adds `skill-retrieval` to `plugins.enabled` in
 hermes plugins enable skill-retrieval
 ```
 
-Restart the agent session so `register()` runs — it patches the system prompt
-and registers the `pre_llm_call` hook.
+Restart the agent session so `register()` runs — it registers the
+`llm_request` middleware and the `pre_llm_call` hook.
 
 Dependencies (install into the Hermes Python env if missing):
 
@@ -111,36 +111,68 @@ Dependencies (install into the Hermes Python env if missing):
 pip install pyyaml
 ```
 
+On CPython 3.14 prefer the host's `hermes_yaml` facade (ruamel.yaml) — the
+plugin resolves it automatically at runtime, falling back to PyYAML. If both
+are missing it logs one warning and keeps running with an empty index.
+
 ## Configuration
 
 | Setting | Default | How to set |
 |---------|---------|------------|
 | `TOP_K` | `6` | Env var `SKILL_RETRIEVAL_TOP_K` |
-| System prompt compaction | enabled | Set `SKILL_RETRIEVAL_COMPACT=0` to disable compaction while keeping BM25 retrieval injection |
+| `INJECT_K` | `TOP_K` | Env var `SKILL_RETRIEVAL_INJECT_K`; how many of the retrieved candidates are injected. A pool wider than the injected set (e.g. `TOP_K=12`, `INJECT_K=6`) lets the Jev rerank filter, not just reorder. Values above `TOP_K` are clamped. |
+| System prompt compaction | disabled | Set `SKILL_RETRIEVAL_COMPACT=1` to enable names-only compaction; BM25 retrieval injection runs either way |
 | BM25 `k1` | `1.5` | Constant in `scripts/bm25_retriever.py` |
 | BM25 `b` | `0.75` | Constant in `scripts/bm25_retriever.py` |
-| Jev rerank | off | Set `SKILL_RETRIEVAL_RERANK=jev` to enable; key in `TYPESAFE_API_KEY` (legacy `TYPESAFE_KEY` accepted), read from `$HERMES_HOME/.env` |
-| Rerank log path | `~/.hermes/data/jev-trial/rerank_ab_log.jsonl` | Env var `SKILL_RETRIEVAL_RERANK_LOG` |
+| Jev rerank | on | Set `SKILL_RETRIEVAL_RERANK=off` to disable; key in `ORCAROUTER_API_KEY`, read from `os.environ` (without a key the BM25 order stands) |
+| Session rerank cache | off | Set `SKILL_RETRIEVAL_RERANK_SESSION_CACHE=1` to reuse a named session's confirmed candidate workset and skip redundant Jev calls |
+| Rerank provider | `orcarouter` (`https://api.orcarouter.ai/v1/systemone`, model `typesafe/jev-1.13`) | `SKILL_RETRIEVAL_RERANK_PROVIDER=typesafe` uses `https://api.typesafe.ai/v1/systemone` with `TYPESAFE_API_KEY`; `openrouter` uses `https://openrouter.ai/api/v1/systemone` with `OPENROUTER_API_KEY`. A provider never uses another provider's key |
+| Rerank log path | `$HERMES_HOME/data/jev-trial/rerank_ab_log.jsonl` (rotates past 5 MB) | Env var `SKILL_RETRIEVAL_RERANK_LOG` |
 
 ```bash
 export SKILL_RETRIEVAL_TOP_K=8
-export SKILL_RETRIEVAL_COMPACT=0
-export SKILL_RETRIEVAL_RERANK=jev
+export SKILL_RETRIEVAL_INJECT_K=6
+export SKILL_RETRIEVAL_COMPACT=1
+export SKILL_RETRIEVAL_RERANK=off
+export SKILL_RETRIEVAL_RERANK_SESSION_CACHE=1
 ```
 
-### Jev rerank (optional, off by default)
+### Jev rerank (on by default)
 
-When `SKILL_RETRIEVAL_RERANK=jev`, the BM25 top-N shortlist is reranked by the
-Jev system-one judgment model (`POST https://api.typesafe.ai/v1/systemone`,
-model `jev-latest`). Behavior:
+Unless `SKILL_RETRIEVAL_RERANK=off`, the BM25 top-N shortlist is reranked by the
+Jev system-one judgment model (`POST https://api.orcarouter.ai/v1/systemone`,
+model `typesafe/jev-1.13`). Behavior:
 
 - **Fail-soft** — 3.0 s timeout, no retries; on any error the request logs a
   warning and BM25's original order stands. Retrieval never blocks on Jev.
-- **Key lookup is HERMES_HOME-scoped** — only `$HERMES_HOME/.env` when set,
-  else `~/.hermes/.env`. No cross-profile fallback.
-- **A/B log** — every query records `{reranked, ms, order_before, order_after}`
-  to the log path above; `scripts/rerank_ab_report.py` summarizes it for
-  trial review.
+- **Env-only config** — all settings come from `os.environ` (never a file
+  read): `ORCAROUTER_API_KEY`, or, with `SKILL_RETRIEVAL_RERANK_PROVIDER` set
+  explicitly, `TYPESAFE_API_KEY` (legacy `TYPESAFE_KEY` accepted) for
+  `typesafe` or `OPENROUTER_API_KEY` for `openrouter` (same contract, served
+  through OpenRouter). A provider never uses another provider's key. Hermes loads
+  the active profile's `.env` into environ at startup, so no cross-profile
+  file is ever read.
+- **A/B log** — every query records the timestamp, session id, a 200-char
+  query excerpt, both orders, probabilities, tokens and latency to the log
+  path above; the log rotates past 5 MB; `scripts/rerank_ab_report.py`
+  summarizes it locally.
+- **Outbound cap** — at most `RERANK_CANDIDATES` (default 12) descriptions
+  are sent per call, even when the caller's shortlist is longer; the
+  remainder keeps BM25 order at the tail and never leaves the machine.
+
+### Session rerank cache (optional, off by default)
+
+This mode targets phase-continuous conversations. The first successful Jev
+rerank freezes the named session's BM25 candidate pool as a workset. Local
+BM25 still runs on every turn. When the candidates that would be injected are
+already in the workset or in the session's confirmed fallback set, the plugin
+uses the current BM25 order and skips the external rerank. A candidate outside
+those sets triggers Jev; it is added to the fallback set only when a successful
+Jev result selects it for injection.
+
+The state is isolated by non-empty session id, bounded to 256 sessions, and
+cleared on skill-catalog mutation. Anonymous requests never reuse it. This
+optimization does not rewrite or mutate Hermes' system prompt.
 
 ## Verify it's working
 
@@ -150,7 +182,7 @@ silently empty. After restart, check the Hermes logs.
 **Healthy start — look for these log lines:**
 
 - `BM25 index built: N docs …`
-- `Skill retrieval plugin registered (top_k=…, compact=true)`
+- `Skill retrieval plugin registered (top_k=…, compact=false, rerank_session_cache=…)`
 
 **Degraded — these warnings mean it's not working:**
 
@@ -162,9 +194,19 @@ silently empty. After restart, check the Hermes logs.
 ## How it works
 
 - **Tokenizer** — lowercases text, strips punctuation, splits on whitespace.
+  Tokens with CJK-script characters are split into bigrams (for CJK-script
+  runs; a 3+-character run is replaced by its bigrams): CJK Unified Ideographs
+  incl. Extension A and B, Japanese kana (fullwidth and halfwidth), and hangul
+  syllables — so Chinese, Japanese and Korean queries can match non-English
+  corpus text, and a mixed token like `用python写` keeps the `python` term.
 - **Corpus** — each skill becomes `"name: description"` plus its frontmatter
-  `triggers:` list and `metadata.hermes.tags` (when present) from SKILL.md YAML.
-  Trigger phrases and tags participate in retrieval scoring but only the
+  `triggers:` list and `metadata.hermes.tags` (when present) and — when the
+  SKILL.md body contains CJK-script characters — the space-joined CJK runs of
+  the body's first ~3000 characters, capped at 200 characters total. With the
+  body in
+  the corpus a CJK query can match skill *content*, not just the (usually
+  English) description. Trigger phrases, tags and the CJK runs participate in
+  retrieval scoring but only the
   description is injected into the prompt. Disabled skills from
   `~/.hermes/config.yaml` are skipped.
 - **Index** — BM25 Okapi TF saturation + Lucene IDF
@@ -191,7 +233,9 @@ silently empty. After restart, check the Hermes logs.
 
 ## Dependencies
 
-- `pyyaml`
+- `pyyaml` — declared in `plugin.yaml` (`pip_dependencies`), so
+  `hermes plugins install skill-retrieval` installs it. On CPython 3.14 the
+  host's `hermes_yaml` facade is used instead when PyYAML is unavailable.
 
 ## Limitations
 
@@ -199,8 +243,9 @@ silently empty. After restart, check the Hermes logs.
   with a skill's description may rank poorly even when the intent matches.
 - Descriptions longer than 200 characters are truncated in the injected block;
   use `skill_view(name)` for the full skill body.
-- Compaction requires Hermes's `agent.prompt_builder` module; if it cannot be
-  imported, Phase 1 is skipped.
+- Compaction uses Hermes's read-only `agent.prompt_builder` helpers; if they
+  cannot be imported, Phase 1 is skipped and retrieval falls back to the
+  standalone loader.
 - A named session is only injected once its system prompt has been built in
   this process (that build records the session's tool capabilities). A session
   restored after a restart without a rebuild gets no injection rather than
@@ -216,6 +261,11 @@ silently empty. After restart, check the Hermes logs.
   though it usually lands within the first few results. Ranking depends entirely
   on your own corpus and how its descriptions are worded, so `TOP_K` below ~5 is
   not recommended.
+- **Compaction** rewrites the request's `<available_skills>` block using
+  read-only imports from `agent.prompt_builder` and `agent.skill_utils`
+  (all ten disclosed in the README); if those change signature, any
+  mid-scan exception falls back to the standalone loader, so the corpus
+  is never silently empty.
 - The stdlib index computes in float64 (the previous scipy version used
   float32). Equal-scoring skills may order differently than before. This is
   harmless — the scores are genuine ties (~1e-6 difference) — but it is a real
